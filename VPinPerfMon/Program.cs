@@ -603,10 +603,7 @@ internal partial class Program
             {
                 Console.WriteLine("\nInserting data into database...");
 
-                using SqliteConnection connection = new($"Data Source={databasePath}");
-                connection.Open();
-
-                using SqliteCommand command = connection.CreateCommand();
+                using SqliteCommand command = new();
                 command.CommandText = @"
                     INSERT INTO CustomPerfStats (
                         GameId,
@@ -958,9 +955,12 @@ internal partial class Program
 
                 AddGradeParameters(command);
 
-                int rowsInserted = command.ExecuteNonQuery();
+                int rowsInserted = ExecuteInsertWithRetry(command, gameId, databasePath);
 
-                Console.WriteLine($"SUCCESS: Data inserted successfully ({rowsInserted} row(s) affected)");
+                if (rowsInserted >= 0)
+                {
+                    Console.WriteLine($"SUCCESS: Data inserted successfully ({rowsInserted} row(s) affected)");
+                }
             }
             catch (SqliteException ex)
             {
@@ -975,6 +975,91 @@ internal partial class Program
     }
 
     private static EventWaitHandle? _stopEvent;
+    private static volatile bool _stoppedByEvent;
+    internal static double DbStartDelaySeconds = 0;
+    internal static int DbBusyTimeoutMs = 5000;
+    internal static int DbMaxAttempts = 3;
+    internal static Action<string> DbLog = Stamp;
+
+    internal static void Stamp(string message) =>
+        Console.WriteLine($"[{DateTime.Now:HH:mm:ss.fff}] {message}");
+
+    /// <summary>
+    /// Inserts with a short BEGIN IMMEDIATE ... COMMIT, retrying on SQLITE_BUSY / SQLITE_LOCKED.
+    /// The connection is opened per attempt and closed straight after. Returns rows inserted, or -1 on failure.
+    /// </summary>
+    internal static int ExecuteInsertWithRetry(SqliteCommand command, int gameId, string databasePath)
+    {
+        const int SqliteBusy = 5;
+        const int SqliteLocked = 6;
+        for (int attempt = 1; ; attempt++)
+        {
+            Stopwatch attemptWatch = Stopwatch.StartNew();
+            try
+            {
+                using SqliteConnection connection = new($"Data Source={databasePath};Default Timeout={Math.Max(1, DbBusyTimeoutMs / 1000)}");
+                connection.Open();
+                using (SqliteCommand pragma = connection.CreateCommand())
+                {
+                    pragma.CommandText = $"PRAGMA busy_timeout = {DbBusyTimeoutMs};";
+                    pragma.ExecuteNonQuery();
+                }
+
+                command.Connection = connection;
+                bool inTransaction = false;
+                try
+                {
+                    using (SqliteCommand begin = connection.CreateCommand())
+                    {
+                        begin.CommandText = "BEGIN IMMEDIATE";
+                        begin.ExecuteNonQuery();
+                        inTransaction = true;
+                    }
+
+                    int rows = command.ExecuteNonQuery();
+                    DbLog($"Insert took {attemptWatch.ElapsedMilliseconds} ms including lock wait (GameId {gameId}, attempt {attempt}).");
+
+                    using (SqliteCommand commit = connection.CreateCommand())
+                    {
+                        commit.CommandText = "COMMIT";
+                        commit.ExecuteNonQuery();
+                        inTransaction = false;
+                    }
+
+                    return rows;
+                }
+                finally
+                {
+                    if (inTransaction)
+                    {
+                        try
+                        {
+                            using SqliteCommand rollback = connection.CreateCommand();
+                            rollback.CommandText = "ROLLBACK";
+                            rollback.ExecuteNonQuery();
+                        }
+                        catch (SqliteException)
+                        {
+                        }
+                    }
+                    command.Connection = null;
+                }
+            }
+            catch (SqliteException ex) when (ex.SqliteErrorCode is SqliteBusy or SqliteLocked)
+            {
+                if (attempt >= DbMaxAttempts)
+                {
+                    DbLog($"Database busy/locked, giving up after {attempt} attempt(s) (GameId {gameId}): {ex.Message}");
+                    return -1;
+                }
+
+                int waitMs = Random.Shared.Next(1000, 2001) + Random.Shared.Next(0, 251);
+                DbLog($"Database busy/locked (GameId {gameId}), retry {attempt} of {DbMaxAttempts - 1} in {waitMs} ms: {ex.Message}");
+                Thread.Sleep(waitMs);
+            }
+        }
+    }
+
     private const string StopEventName = "Local\\VPinPerfMon_Stop";
 
     private static void OutputHeader()
@@ -1172,6 +1257,14 @@ internal partial class Program
                 bool.TryParse(args[i + 1], out deleteCsv);
                 i++;
             }
+            else if (args[i].Equals("--dbdelay", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                if (double.TryParse(args[i + 1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double dbDelay) && dbDelay >= 0)
+                {
+                    DbStartDelaySeconds = dbDelay;
+                }
+                i++;
+            }
             else if (args[i].Equals("--logconsole", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
             {
                 // Already pre-scanned above, skip
@@ -1300,8 +1393,13 @@ internal partial class Program
         // Create named event for external stop signal
         try
         {
-            _stopEvent = new EventWaitHandle(false, EventResetMode.ManualReset, StopEventName);
+            _stopEvent = new EventWaitHandle(false, EventResetMode.ManualReset, StopEventName, out bool createdNew);
             Console.WriteLine($"Stop event created: {StopEventName}");
+            if (!createdNew && _stopEvent.WaitOne(0))
+            {
+                _stopEvent.Reset();
+                Stamp("Discarded a stale stop signal left by a previous instance.");
+            }
         }
         catch (Exception ex)
         {
@@ -1369,8 +1467,10 @@ internal partial class Program
 
         // Wait for monitoring task to complete and get results
         PerformanceData perfData = await monitoringTask;
+        Stamp("Monitoring task finished.");
 
         perfData.PrintStatistics();
+        Stamp("Statistics printed.");
 
         // Insert data directly to database if requested
         if (insertToDb)
@@ -1382,7 +1482,15 @@ internal partial class Program
                 perfData.FileAnalysisPath = Path.GetFullPath($"{baseFilename}.txt");
             }
 
+            if (_stoppedByEvent && DbStartDelaySeconds > 0)
+            {
+                Console.WriteLine($"Waiting {DbStartDelaySeconds:0.##}s before database write so PinUP Popper can finish its writes...");
+                await Task.Delay(TimeSpan.FromSeconds(DbStartDelaySeconds));
+            }
+
+            Stamp("Database insert starting.");
             perfData.InsertToDatabase(gameId, isVR, databasePath);
+            Stamp("Database insert finished.");
         }
 
         // Save console output to file if requested
@@ -1402,6 +1510,7 @@ internal partial class Program
 
         // Cleanup
         _stopEvent?.Dispose();
+        Stamp("Exiting.");
 
         return 0;
     }
@@ -1703,6 +1812,7 @@ internal partial class Program
         Console.WriteLine("Output:");
         Console.WriteLine("  --sqlitedbpath <path>      Path to SQLite database file");
         Console.WriteLine("                             (default: C:\\vPinball\\PinUPSystem\\PUPDatabase.db)");
+        Console.WriteLine("  --dbdelay <seconds>        Wait before the database write after an external stop event (default: 0, no delay)");
         Console.WriteLine("  --outputsql                Insert data directly into the database. Omit to write to console only.");
         Console.WriteLine("  --createsql                Create database table and indexes (ignores capturing - used for setup)");
         Console.WriteLine("  --regrade                  Re-grade past runs from the CSV/TXT files in --logpath and update their database rows.");
@@ -1771,6 +1881,8 @@ internal partial class Program
                 if (index == 0) // Stop event was signaled
                 {
                     Console.WriteLine("External stop signal received.");
+                    Stamp("Stop signal received.");
+                    _stoppedByEvent = true;
                     cancellationTokenSource.Cancel();
                 }
             }
