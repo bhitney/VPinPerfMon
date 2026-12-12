@@ -600,9 +600,10 @@ VPinPerfMon.exe --gameid 500 --process_name VPinballX64.exe --deletecsv false --
 **Interactive**: Press `q` at any time to stop data collection.
 
 **Programmatic** (from batch file or script):
-```powershell
-powershell -Command "[System.Threading.EventWaitHandle]::OpenExisting('Local\VPinPerfMon_Stop').Set()"
+```bat
+VPinPerfMon stop
 ```
+
 
 ---
 

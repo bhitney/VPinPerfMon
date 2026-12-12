@@ -7,6 +7,8 @@ using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -1099,8 +1101,37 @@ internal partial class Program
         }
     }
 
+    private const string RunningMutexName = "Local\\VPinPerfMon_Running";
+    private static Mutex? _runningMutex;
+
+    private static int SendStopSignal()
+    {
+        try
+        {
+            using EventWaitHandle stopEvent = EventWaitHandleAcl.OpenExisting(StopEventName, EventWaitHandleRights.Modify | EventWaitHandleRights.Synchronize);
+            stopEvent.Set();
+            Console.WriteLine("Stop signal sent.");
+            return 0;
+        }
+        catch (WaitHandleCannotBeOpenedException)
+        {
+            Console.Error.WriteLine("No monitoring session is running.");
+            return 1;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine("Access denied: the running session uses a different privilege level. Run 'VPinPerfMon stop' with the same privileges (elevated or not) as the monitoring session.");
+            return 2;
+        }
+    }
+
     static async Task<int> Main(string[] args)
     {
+        if (args.Length > 0 && args[0].Equals("stop", StringComparison.OrdinalIgnoreCase))
+        {
+            return SendStopSignal();
+        }
+
         // Parse common database path first
         string databasePath = @"C:\vPinball\PinUPSystem\PUPDatabase.db";
         
@@ -1390,10 +1421,25 @@ internal partial class Program
         // Setup cancellation
         using CancellationTokenSource cancellationTokenSource = new();
 
+        // Allow only one monitoring session at a time
+        _runningMutex = new Mutex(true, RunningMutexName, out bool mutexCreated);
+        if (!mutexCreated)
+        {
+            Console.Error.WriteLine("A monitoring session is already running. Use 'VPinPerfMon stop' to end it.");
+            _runningMutex.Dispose();
+            _runningMutex = null;
+            return 3;
+        }
+
         // Create named event for external stop signal
         try
         {
-            _stopEvent = new EventWaitHandle(false, EventResetMode.ManualReset, StopEventName, out bool createdNew);
+            EventWaitHandleSecurity stopSecurity = new();
+            stopSecurity.AddAccessRule(new EventWaitHandleAccessRule(
+                new SecurityIdentifier(WellKnownSidType.WorldSid, null),
+                EventWaitHandleRights.Modify | EventWaitHandleRights.Synchronize,
+                AccessControlType.Allow));
+            _stopEvent = EventWaitHandleAcl.Create(false, EventResetMode.ManualReset, StopEventName, out bool createdNew, stopSecurity);
             Console.WriteLine($"Stop event created: {StopEventName}");
             if (!createdNew && _stopEvent.WaitOne(0))
             {
@@ -1510,6 +1556,7 @@ internal partial class Program
 
         // Cleanup
         _stopEvent?.Dispose();
+        _runningMutex?.Dispose();
         Stamp("Exiting.");
 
         return 0;
@@ -1784,6 +1831,10 @@ internal partial class Program
     {
         OutputHeader();
         Console.WriteLine("Usage: VPinPerfMon [options]");
+        Console.WriteLine("       VPinPerfMon stop");
+        Console.WriteLine();
+        Console.WriteLine("Commands:");
+        Console.WriteLine("  stop                       Stop a running session (exit code 0 = sent, 1 = none running, 2 = access denied)");
         Console.WriteLine();
         Console.WriteLine("Options:");
         Console.WriteLine("  --delaystart <seconds>     Warm-up period before collecting data (default: 5)");
@@ -1834,7 +1885,7 @@ internal partial class Program
         Console.WriteLine("Note for FPS: Download PresentMon from https://github.com/GameTechDev/PresentMon/releases");
         Console.WriteLine();
         Console.WriteLine("To stop from batch file:");
-        Console.WriteLine("  powershell -Command \"[System.Threading.EventWaitHandle]::OpenExisting('Local\\VPinPerfMon_Stop').Set()\"");
+        Console.WriteLine("  VPinPerfMon stop");
         Console.WriteLine();
         Console.WriteLine("To mark a moment in SysEvents (user flag), run SendUserFlag.exe");
         Console.WriteLine();
