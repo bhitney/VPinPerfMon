@@ -26,7 +26,7 @@ Automated performance capture for pinball emulators (and any Windows application
    VPinPerfMon.exe --delaystart 15 --timeout 45 --presentmonpath "PresentMon-2.5.0-x64.exe" --process_name VPinballX64.exe
    ```
 
-troubleshooting.
+See [`VPinPerfMon/readme.md`](VPinPerfMon/readme.md) for the complete command reference, output examples, stutter-score methodology, and troubleshooting.
 
 ## Reports
 
