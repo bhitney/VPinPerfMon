@@ -8,6 +8,11 @@ captures:
    SQLite database into a `CustomPerfStats_<timestamp>.csv`.
 2. **`generate_scatter_report.py`** — turns that CSV into the HTML report.
 
+> **Looking for more?** A more complete standalone report generator is available at
+> [bhitney/VpinReports](https://github.com/bhitney/VpinReports). It includes more
+> extensive performance reports, play history, and AI recommendations. The scripts
+> described here remain available.
+
 ## Getting started
 
 Install Python 3 and `pandas`, then run these commands from the repository root:
